@@ -15,7 +15,7 @@ int gLineH = 20;
 int gLeft = 0;
 int gTop = 0;
 
-TTF_Font* openFont(const char* userPath) {
+TTF_Font* openFontSized(const char* userPath, int size) {
     std::vector<std::string> cands;
     if (userPath) cands.push_back(userPath);
     cands.insert(cands.end(), {
@@ -27,10 +27,12 @@ TTF_Font* openFont(const char* userPath) {
         "/System/Library/Fonts/Menlo.ttc",
         });
     for (auto& p : cands) {
-        if (TTF_Font* f = TTF_OpenFont(p.c_str(), FONT_SIZE)) return f;
+        if (TTF_Font* f = TTF_OpenFont(p.c_str(), size)) return f;
     }
     return nullptr;
 }
+
+TTF_Font* openFont(const char* userPath) { return openFontSized(userPath, FONT_SIZE); }
 
 std::string detab(const std::string& s) {
     std::string r = s;
@@ -283,8 +285,13 @@ void render(SDL_Renderer* ren, const std::vector<Item>& items, int winW) {
 // ============================================================
 
 // ---------------- 状態 ----------------
-void FileDialog::open(Mode mode, const fs::path& startDir, const std::string& defaultName) {
+void FileDialog::open(Mode mode, const fs::path& startDir, const std::string& defaultName,
+                      const std::string& title, const std::string& note,
+                      const std::vector<std::string>& exts) {
     mode_ = mode;
+    exts_ = exts.empty() ? std::vector<std::string>{ ".lua" } : exts;
+    title_ = title;
+    note_ = note;
     finished_ = accepted_ = false;
     result_.clear();
     message_.clear();
@@ -322,7 +329,7 @@ void FileDialog::refresh() {
         if (it->is_directory(e2)) {
             dirs.push_back({ n, true });
         }
-        else if (mode_ != Mode::Folder && (showAll_ || equals_ext(it->path(), ".lua"))) {
+        else if (mode_ != Mode::Folder && (showAll_ || matchesExt(it->path()))) {
             files.push_back({ n, false });
         }
     }
@@ -368,6 +375,37 @@ void FileDialog::cancel() {
     finished_ = true;
 }
 
+bool FileDialog::matchesExt(const fs::path& p) const {
+    for (const auto& e : exts_)
+        if (equals_ext(p, e)) return true;
+    return false;
+}
+
+std::string FileDialog::extText() const {
+    std::string s;
+    for (const auto& e : exts_) s += (s.empty() ? "" : "/") + e;
+    return s;
+}
+
+// 元の File_Open / File_Save_as の「+Dir」ボタンに相当。作ったフォルダへそのまま移動する。
+void FileDialog::makeDir() {
+    std::string text = name_.buf.line(0);
+    size_t a = text.find_first_not_of(" \t"), b = text.find_last_not_of(" \t");
+    text = (a == std::string::npos) ? "" : text.substr(a, b - a + 1);
+    if (text.empty()) { message_ = "Enter a folder name"; return; }
+
+    fs::path p = resolve(text);
+    std::error_code ec;
+    if (fs::exists(p, ec)) { message_ = "Already exists"; return; }
+    fs::create_directories(p, ec);
+    if (ec || !fs::is_directory(p, ec)) { message_ = "Cannot create folder"; return; }
+
+    enter(p);
+    setName("");
+    pendingOverwrite_.clear();
+    message_ = "Created folder";
+}
+
 void FileDialog::confirm() {
     std::string text = name_.buf.line(0);
     // 前後の空白を除去
@@ -400,7 +438,7 @@ void FileDialog::confirm() {
         return;
     }
     // SaveAs
-    if (!p.has_extension()) p += ".lua";
+    if (!p.has_extension()) p += exts_.front();
     std::string ps = path2string_s(p);
     if (fs::exists(p, ec) && pendingOverwrite_ != ps) {
         pendingOverwrite_ = ps;
@@ -456,9 +494,10 @@ FileDialog::Layout FileDialog::layout(int winW, int winH) const {
     const int listY = L.pathLine.y + gLineH + 4;
     L.list = { L.box.x + 8, listY, bw - 16, std::max(gLineH, inputY - 6 - listY) };
     L.rows = std::max(1, L.list.h / gLineH);
-    const int inW = std::max(60, bw - 266);
+    const int inW = std::max(60, bw - 340);          // 70(ラベル) + 入力欄 + 70(+Dir) + 90(OK) + 90(Cancel) + 余白
     L.input = { L.box.x + 70, inputY, inW, rowH };
-    L.ok = { L.input.x + inW + 4, inputY, 90, rowH };
+    L.mkdir = { L.input.x + inW + 4, inputY, 70, rowH };
+    L.ok = { L.mkdir.x + 74, inputY, 90, rowH };
     L.cancel = { L.ok.x + 94, inputY, 90, rowH };
     L.msg = { L.box.x + 8, msgY, bw - 16, gLineH };
     L.hint = { L.box.x + 8, hintY, bw - 16, gLineH };
@@ -492,7 +531,7 @@ void FileDialog::handleEvent(const SDL_Event& e, int winW, int winH) {
         case SDLK_DOWN:     moveSel(1, L.rows); break;
         case SDLK_PAGEUP:   moveSel(-L.rows, L.rows); break;
         case SDLK_PAGEDOWN: moveSel(L.rows, L.rows); break;
-        case SDLK_TAB:      showAll_ = !showAll_; refresh(); break;
+        case SDLK_TAB:      if (mode_ != Mode::Folder) { showAll_ = !showAll_; refresh(); } break;
         default: break;
         }
         break;
@@ -515,6 +554,7 @@ void FileDialog::handleEvent(const SDL_Event& e, int winW, int winH) {
         const int mx = e.button.x, my = e.button.y;
         if (inRect(L.ok, mx, my)) { confirm(); break; }
         if (inRect(L.cancel, mx, my)) { cancel(); break; }
+        if (inRect(L.mkdir, mx, my)) { makeDir(); break; }
         if (inRect(L.input, mx, my)) {
             int col = hitCol(name_.buf.line(0), mx - L.input.x - 4 + name_.scrollX);
             name_.hasSelection = false;
@@ -555,7 +595,8 @@ void FileDialog::render(SDL_Renderer* ren, int winW, int winH, bool caretOn) {
     fillRect(ren, L.box, { 50, 52, 62, 255 });
     drawRectOutline(ren, L.box, { 100, 100, 120, 255 });
 
-    const char* title = mode_ == Mode::Open ? "Open File" : mode_ == Mode::SaveAs ? "Save As" : "Select Project Folder";
+    const std::string title = !title_.empty() ? title_
+        : mode_ == Mode::Open ? "Open File" : mode_ == Mode::SaveAs ? "Save As" : "Select Project Folder";
     const char* okLabel = mode_ == Mode::Open ? "Open" : mode_ == Mode::SaveAs ? "Save" : "Select";
     fillRect(ren, { L.box.x, L.box.y, L.box.w, gLineH + 6 }, { 40, 80, 140, 255 });
     drawText(ren, title, L.box.x + 10, L.box.y + 3, kWhite);
@@ -587,15 +628,23 @@ void FileDialog::render(SDL_Renderer* ren, int winW, int winH, bool caretOn) {
     // 入力欄・ボタン
     drawText(ren, "Name:", L.box.x + 8, L.input.y + 2, kLineNo);
     drawLineEdit(ren, name_, L.input, true, caretOn);
-    for (const auto& b : { std::make_pair(L.ok, std::string(okLabel)), std::make_pair(L.cancel, std::string("Cancel")) }) {
+    for (const auto& b : { std::make_pair(L.mkdir, std::string("+Dir")), std::make_pair(L.ok, std::string(okLabel)),
+                           std::make_pair(L.cancel, std::string("Cancel")) }) {
         fillRect(ren, b.first, { 70, 70, 80, 255 });
         drawRectOutline(ren, b.first, { 120, 120, 135, 255 });
         drawText(ren, b.second, b.first.x + (b.first.w - textW(b.second)) / 2, b.first.y + (b.first.h - gLineH) / 2, kWhite);
     }
 
+    // メッセージ・ヒントは枠からはみ出さないよう、枠の内側にクリップする
+    SDL_Rect textClip{ L.box.x + 4, L.msg.y, L.box.w - 8, L.hint.y + L.hint.h - L.msg.y };
+    SDL_RenderSetClipRect(ren, &textClip);
     if (!message_.empty()) drawText(ren, message_, L.msg.x, L.msg.y, { 235, 165, 90, 255 });
-    std::string hint = std::string("Enter: ") + okLabel + "   Tab: " + (showAll_ ? "only .lua" : "all files") + "   Alt+Up: parent   Esc: cancel";
+    else if (!note_.empty()) drawText(ren, note_, L.msg.x, L.msg.y, kLineNo);
+    std::string hint = std::string("Enter: ") + okLabel;
+    if (mode_ != Mode::Folder) hint += std::string("   Tab: ") + (showAll_ ? "only " + extText() : std::string("all files"));   // フォルダ選択ではファイルを出さない
+    hint += "   Alt+Up: parent   Esc: cancel";
     drawText(ren, hint, L.hint.x, L.hint.y, kLineNo);
+    SDL_RenderSetClipRect(ren, nullptr);
 }
 
 // ============================================================
@@ -771,8 +820,14 @@ int TreeExplorer::indexOfSelected(const std::vector<Row>& rows) const {
     return -1;
 }
 
+bool TreeExplorer::isOpenable(const fs::path& p) const {
+    for (const auto& e : openExts_)
+        if (equals_ext(p, e)) return true;
+    return false;
+}
+
 TreeExplorer::Action TreeExplorer::openFor(const Node& n) {
-    if (!equals_ext(n.path, ".lua")) return Action::NonLua;
+    if (!isOpenable(n.path)) return Action::NonLua;
     openRequest_ = path2string_s(n.path);
     return Action::OpenFile;
 }
@@ -989,7 +1044,7 @@ void TreeExplorer::render(SDL_Renderer* ren, SDL_Rect area, bool focused) {
 
         SDL_Color tc;
         if (n.isDir) tc = { 255, 225, 150, 255 };
-        else if (equals_ext(n.path, ".lua")) tc = active ? SDL_Color{ 255, 255, 255, 255 } : kWhite;
+        else if (isOpenable(n.path)) tc = active ? SDL_Color{ 255, 255, 255, 255 } : kWhite;
         else tc = { 125, 125, 140, 255 };   // .lua 以外は開けないので暗く
         drawText(ren, n.name, ix + 22, y, tc);
     }

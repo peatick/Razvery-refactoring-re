@@ -192,6 +192,7 @@ bool ProjectScripts::loadConfig(const std::string& cfgPath) {
     if (!fs::is_directory(rp, ec)) return false;
     root_ = rp;
     rescan();
+    loadBinds(cfgPath);
     return true;
 }
 
@@ -200,9 +201,19 @@ bool ProjectScripts::setRoot(const std::string& dir, const std::string& cfgPath)
     std::error_code ec;
     if (!fs::is_directory(rp, ec)) return false;
     root_ = rp;
-    writeConfigPath(cfgPath, path2string_s(root_));
+    configWritten_ = writeConfigPath(cfgPath, path2string_s(root_));
     rescan();
+    loadBinds(cfgPath);
     return true;
+}
+
+bool ProjectScripts::newProject(const std::string& dir, const std::string& cfgPath) {
+    fs::path rp = str2path(dir);
+    std::error_code ec;
+    if (!fs::is_directory(rp, ec)) return false;
+    for (const char* sub : { "img", "script", "maps" })   // 既にあれば何もしない
+        fs::create_directories(rp / sub, ec);
+    return setRoot(dir, cfgPath);
 }
 
 fs::path ProjectScripts::scriptDir() const {
@@ -614,5 +625,36 @@ void Completion::render(SDL_Renderer* ren, const std::string& lineText, int line
         int pw = textW(pos);
         fillRect(ren, { x + w - pw - 8, y + h, pw + 8, gLineH }, { 45, 47, 58, 255 });
         drawText(ren, pos, x + w - pw - 4, y + h, kLineNo);
+    }
+}
+
+// ================= Key_Binds =================
+SDL_Keycode ProjectScripts::toKeycode(const std::string& s) {
+    const std::string t = lowerAscii(s);
+    if (t.size() == 1) {
+        const char c = t[0];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return c;   // SDLK_a〜SDLK_z / SDLK_0〜9 は ASCII と同じ値
+    }
+    if (t == "space") return SDLK_SPACE;
+    if (t == "tab") return SDLK_TAB;
+    if (t == "alt") return SDLK_LALT;
+    if (t == "ctrl") return SDLK_LCTRL;
+    if (t == "shift") return SDLK_LSHIFT;
+    if (t == "up") return SDLK_UP;
+    if (t == "down") return SDLK_DOWN;
+    if (t == "left") return SDLK_LEFT;
+    if (t == "right") return SDLK_RIGHT;
+    if (t == "enter" || t == "return") return SDLK_RETURN;
+    if (t == "esc" || t == "escape") return SDLK_ESCAPE;
+    return SDLK_UNKNOWN;
+}
+
+void ProjectScripts::loadBinds(const std::string& cfgPath) {
+    binds_.clear();
+    Config c;
+    if (!c.load(cfgPath)) return;
+    for (const auto& [name, value] : c.get_section("Key_Binds")) {
+        const SDL_Keycode k = toKeycode(value);
+        if (k != SDLK_UNKNOWN) binds_[name] = k;
     }
 }

@@ -75,6 +75,18 @@ public:
     bool loadConfig(const std::string& cfgPath = "Project.MDGW");
     // ルートを変更して Project.MDGW に書き込み、走査する。
     bool setRoot(const std::string& dir, const std::string& cfgPath = "Project.MDGW");
+    // 新規プロジェクト: img / script / maps を作り(元の AssetLoader::init と同じ)、setRoot する。
+    bool newProject(const std::string& dir, const std::string& cfgPath = "Project.MDGW");
+    // 直近の setRoot / newProject で Project.MDGW を書き込めたか
+    bool configWritten() const { return configWritten_; }
+
+    // Project.MDGW の [Key_Binds](Play で使う)。元の AssetLoader::load_binds に相当。
+    //   [Key_Binds]
+    //   forw = d
+    void loadBinds(const std::string& cfgPath = "Project.MDGW");
+    const std::unordered_map<std::string, SDL_Keycode>& binds() const { return binds_; }
+    // "a"〜"z" / "0"〜"9" / space tab alt ctrl shift up down left right enter esc。不明なら SDLK_UNKNOWN。
+    static SDL_Keycode toKeycode(const std::string& s);
 
     bool hasRoot() const { return !root_.empty(); }
     const fs::path& root() const { return root_; }
@@ -94,6 +106,8 @@ public:
 
 private:
     fs::path root_;
+    bool configWritten_ = true;
+    std::unordered_map<std::string, SDL_Keycode> binds_;
     std::map<std::string, std::vector<lualex::FunctionDefinition>> defs_;
 };
 

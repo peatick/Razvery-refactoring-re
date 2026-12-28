@@ -6,6 +6,8 @@
 #include <vector>
 #include "ui.h"
 #include "lang.h"
+#include "tools.h"
+#include "engine.h"
 
 // ============================================================
 // document
@@ -79,13 +81,18 @@ private:
 
 enum class Focus { Text, Search, Tree };
 
+// 元の ScriptEditor / Paint / MapEditor のタブに相当
+enum class EditMode { Script, Paint, Map };
+
 // メニュー項目の ID
 enum class MenuCmd {
     None = 0,
-    New, Open, OpenFolder, Save, SaveAs, CloseTab, Quit,
+    NewProject, New, Open, OpenFolder, Save, SaveAs, CloseTab, Quit,
     Undo, Redo, Cut, Copy, Paste, SelectAll, Find, FindNext, FindPrev,
     ToggleExplorer, NextTab, PrevTab,
-    Completion, Rescan
+    Completion, Rescan,
+    ModeScript, ModePaint, ModeMap,
+    Play, Stop
 };
 
 class App {
@@ -97,7 +104,7 @@ public:
 
 private:
     enum class Modal { None, FileDialog, ConfirmClose, ConfirmQuit };
-    enum class Purpose { Open, SaveAs, Folder };
+    enum class Purpose { Open, SaveAs, Folder, NewProject };
 
     // --- 状態 ---
     SDL_Window* win_ = nullptr;
@@ -116,8 +123,19 @@ private:
     // 左側のエクスプローラー
     TreeExplorer tree_;
     MenuBar menu_;
+
+    // ペイント / マップエディタ
+    EditMode mode_ = EditMode::Script;
+    PaintPane paint_;
+    TTF_Font* smallFont_ = nullptr;   // ペイントのツールバー用(元は font_sml の 12pt が渡っていた)
+    MapPane map_;
+
+    // ゲームの実行(Play)
+    GameRunner game_;
+    bool gameRunning_ = false;
+    TTF_Font* bigFont_ = nullptr;      // エラー画面の見出し(元の font_err、44pt)
     bool treeVisible_ = true;
-    int treeW_ = 220;
+    int treeW_ = 200;      // 元のツリーと同じ幅(ペイントのツールバーが重ならない幅の目安にもなる)
     bool draggingSplit_ = false;
     SDL_Cursor* cursorSplit_ = nullptr;
     Completion completion_;
@@ -162,7 +180,8 @@ private:
     bool saveDoc(int index);
     void requestQuit();
     void registerDocDefs(Document& d);
-    void setProjectRoot(const std::string& dir);
+    // create=true: 新規プロジェクト(img / script / maps も作る)。false: 既存フォルダを開くだけ。
+    void setProjectRoot(const std::string& dir, bool create = false);
 
     // --- エクスプローラー ---
     void initTree();
@@ -178,10 +197,39 @@ private:
     void editViaKey(SDL_Keycode key);      // Edit メニュー: 対応する Ctrl+キー として処理する
     void rescanProject();
 
+    // --- モード(ペイント / マップエディタ) ---
+    void setMode(EditMode m);
+    SDL_Rect modeRect(int i) const;            // メニューバー右端の切り替えボタン
+    int modeAt(int x, int y) const;
+    void drawModeTabs();
+    std::vector<std::string> openExts() const; // 今のモードで開けるファイルの種類
+    SDL_Rect toolArea() const;                 // ツリーの右側(マップエディタの領域)
+    SDL_Rect paintBounds() const;              // PaintWidget に渡す領域(左 200px はツリーの置き場所)
+    void updateToolBounds();
+    void renderToolMode();
+    void forwardToTool(const SDL_Event& e);
+    void openPath(const std::string& path);    // ツリー/ダイアログから開く(モードごとに振り分け)
+    void newForMode();
+    void saveForMode();
+    void saveAsForMode();
+    void beginSaveAsTool();
+    void saveToolAs(const std::string& path);
+    bool toolsModified();                      // ペイントとマップのどちらかに未保存の変更があるか
+    bool currentToolModified();                // 今のモードのものだけ
+    std::string toolFileName() const;
+
+    // --- ゲームの実行(元の GameEngine_Play ボタン) ---
+    SDL_Rect playRect() const;                 // メニューバー右端、モードタブの左
+    void drawPlayButton();
+    void playGame();
+    void stopGame();
+    void pollGame();                           // 毎フレーム: ゲームを1コマ進め、終了を検出する
+
     // --- ダイアログ ---
     void beginOpen();
     void beginSaveAs(int index);
     void beginFolder();
+    void beginNewProject();                // Project.MDGW を作るフォルダを選ぶ
     void afterDialog();
     void handleConfirmKey(SDL_Keycode key);
 

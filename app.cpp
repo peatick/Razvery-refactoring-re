@@ -203,16 +203,21 @@ bool App::init(const std::vector<std::string>& files, const char* fontPath) {
         return false;
     }
     gLineH = TTF_FontLineSkip(gFont) + 2;
+    smallFont_ = openFontSized(fontPath, FONTSML_SIZE);
+    if (!smallFont_) smallFont_ = gFont;
+    bigFont_ = openFontSized(fontPath, 44);
+    if (!bigFont_) bigFont_ = gFont;
     gTop = gLineH + 6;                 // メニューバーの高さ
 
     search_.init();
-    project_.loadConfig();            // Project.MDGW があればプロジェクトを読み込む
+    const bool projectLoaded = project_.loadConfig();   // Project.MDGW があればプロジェクトを読み込む
     for (const auto& f : files) openFile(f);
     if (docs_.empty()) newDoc();
 
     cursorSplit_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZEWE);
     initMenus();
     initTree();
+    if (!projectLoaded) beginNewProject();   // 設定が無い(または指す先が無い)ときはフォルダを選んで作成
 
     SDL_StartTextInput();
     return true;
@@ -223,12 +228,20 @@ void App::run() {
     while (running_) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) handleEvent(e);
+        pollGame();
         render();
         SDL_Delay(8);
     }
 }
 
 void App::shutdown() {
+    game_.stop();                       // ゲームのウィンドウ(と Lua)を先に片付ける
+    paint_.shutdown();                  // レンダラーを壊す前に、テクスチャを持つものを片付ける
+    map_.shutdown();
+    if (smallFont_ && smallFont_ != gFont) TTF_CloseFont(smallFont_);
+    smallFont_ = nullptr;
+    if (bigFont_ && bigFont_ != gFont) TTF_CloseFont(bigFont_);
+    bigFont_ = nullptr;
     docs_.clear();
     if (cursorSplit_) { SDL_FreeCursor(cursorSplit_); cursorSplit_ = nullptr; }
     if (gFont) { TTF_CloseFont(gFont); gFont = nullptr; }
@@ -361,23 +374,33 @@ void App::requestQuit() {
         if (d->dirty) d->relex();
         if (d->modified) { modal_ = Modal::ConfirmQuit; return; }
     }
+    if (toolsModified()) { modal_ = Modal::ConfirmQuit; return; }
     running_ = false;
 }
 
-void App::setProjectRoot(const std::string& dir) {
-    if (!project_.setRoot(dir)) { status("Invalid folder"); return; }
+void App::setProjectRoot(const std::string& dir, bool create) {
+    if (!(create ? project_.newProject(dir) : project_.setRoot(dir))) { status("Invalid folder"); return; }
     for (auto& d : docs_) registerDocDefs(*d);   // 開いているファイルの(未保存の)定義を戻す
     tree_.setRoot(project_.root());
     tree_.expandTo(project_.scriptDir());
     syncTree();
-    status("Project: " + path2string_s(project_.root().filename()) +
-        " (" + std::to_string(project_.fileCount()) + " scripts)");
+    std::string msg = std::string(create ? "Project created: " : "Project: ") +
+        path2string_s(project_.root().filename()) +
+        " (" + std::to_string(project_.fileCount()) + " scripts)";
+    if (!project_.configWritten()) msg += "  [Project.MDGW could not be written]";
+    status(msg);
 }
 
 // ================= ダイアログ =================
 void App::beginOpen() {
     purpose_ = Purpose::Open;
-    dialog_.open(FileDialog::Mode::Open, defaultDir());
+    fs::path start = defaultDir();
+    if (mode_ != EditMode::Script && project_.hasRoot()) {      // 画像は img、マップは maps から始める
+        std::error_code ec;
+        const fs::path sub = project_.root() / (mode_ == EditMode::Paint ? "img" : "maps");
+        if (fs::is_directory(sub, ec)) start = sub;
+    }
+    dialog_.open(FileDialog::Mode::Open, start, "", "", "", openExts());
     modal_ = Modal::FileDialog;
 }
 
@@ -389,6 +412,15 @@ void App::beginSaveAs(int index) {
     std::string name = d.path.empty() ? "" : path2string_s(str2path(d.path).filename());
     fs::path start = d.path.empty() ? defaultDir() : str2path(d.path).parent_path();
     dialog_.open(FileDialog::Mode::SaveAs, start, name);
+    modal_ = Modal::FileDialog;
+}
+
+void App::beginNewProject() {
+    purpose_ = Purpose::NewProject;
+    std::error_code ec;
+    dialog_.open(FileDialog::Mode::Folder, project_.hasRoot() ? project_.root() : fs::current_path(ec), "",
+        "New Project - Select Folder",
+        "Creates img / script / maps and Project.MDGW here");
     modal_ = Modal::FileDialog;
 }
 
@@ -405,9 +437,10 @@ void App::afterDialog() {
 
     switch (purpose_) {
     case Purpose::Open:
-        if (ok) openFile(res);
+        if (ok) openPath(res);
         break;
     case Purpose::SaveAs:
+        if (mode_ != EditMode::Script) { if (ok) saveToolAs(res); break; }
         if (ok && dialogDoc_ >= 0 && dialogDoc_ < (int)docs_.size()) {
             Document& d = *docs_[dialogDoc_];
             project_.remove(d.key);
@@ -428,6 +461,10 @@ void App::afterDialog() {
         break;
     case Purpose::Folder:
         if (ok) setProjectRoot(res);
+        break;
+    case Purpose::NewProject:
+        if (ok) setProjectRoot(res, true);
+        else status("No project. Use File > New Project... to create one");
         break;
     }
 }
@@ -482,12 +519,13 @@ void App::onKey(const SDL_KeyboardEvent& k) {
     if ((k.keysym.mod & KMOD_ALT) && !ctrl && key >= SDLK_a && key <= SDLK_z) {
         if (menu_.openByMnemonic(static_cast<char>(key))) { completion_.hide(); return; }
     }
+    if (key == SDLK_F5) { if (shift) stopGame(); else playGame(); return; }      // F5: 実行 / Shift+F5: 停止
     if (ctrl) {
         switch (key) {
-        case SDLK_f: openSearch(); return;
-        case SDLK_s: if (shift) beginSaveAs(cur_); else saveDoc(cur_); return;
+        case SDLK_f: if (mode_ == EditMode::Script) openSearch(); return;
+        case SDLK_s: if (shift) saveAsForMode(); else saveForMode(); return;
         case SDLK_o: if (shift) beginFolder(); else beginOpen(); return;
-        case SDLK_n: newDoc(); return;
+        case SDLK_n: if (shift) beginNewProject(); else newForMode(); return;
         case SDLK_b: toggleTree(); return;   // エクスプローラーの表示/非表示
         case SDLK_e:   // Ctrl+Shift+E: エクスプローラーへフォーカス
             if (shift) {
@@ -499,16 +537,28 @@ void App::onKey(const SDL_KeyboardEvent& k) {
             }
             break;
         case SDLK_SPACE:   // 候補を強制表示
-            if (focus_ == Focus::Text) { complDirty_ = true; complForce_ = true; }
+            if (mode_ == EditMode::Script && focus_ == Focus::Text) { complDirty_ = true; complForce_ = true; }
             return;
-        case SDLK_w: requestClose(cur_); return;
+        case SDLK_w: if (mode_ == EditMode::Script) requestClose(cur_); return;
         case SDLK_q: requestQuit(); return;
-        case SDLK_TAB: switchTo(cur_ + (shift ? -1 : 1)); return;
-        case SDLK_PAGEDOWN: switchTo(cur_ + 1); return;
-        case SDLK_PAGEUP: switchTo(cur_ - 1); return;
+        case SDLK_1: setMode(EditMode::Script); return;
+        case SDLK_2: setMode(EditMode::Paint); return;
+        case SDLK_3: setMode(EditMode::Map); return;
+        case SDLK_TAB: if (mode_ == EditMode::Script) switchTo(cur_ + (shift ? -1 : 1)); return;
+        case SDLK_PAGEDOWN: if (mode_ == EditMode::Script) switchTo(cur_ + 1); return;
+        case SDLK_PAGEUP: if (mode_ == EditMode::Script) switchTo(cur_ - 1); return;
         default: break;
         }
     }
+    // ペイント / マップでは、残りのキーはそのツールへ渡す(ツリーにフォーカスがあるときを除く)
+    if (mode_ != EditMode::Script && focus_ != Focus::Tree) {
+        SDL_Event ev{};
+        ev.type = SDL_KEYDOWN;
+        ev.key = k;
+        forwardToTool(ev);
+        return;
+    }
+
     if (key == SDLK_ESCAPE) {
         if (completion_.visible) { completion_.hide(); return; }
         if (focus_ == Focus::Tree) { focus_ = Focus::Text; return; }
@@ -606,7 +656,17 @@ void App::onKey(const SDL_KeyboardEvent& k) {
 
 void App::handleEvent(const SDL_Event& e) {
     syncLeft();
-    if (e.type == SDL_QUIT) { requestQuit(); return; }
+    if (e.type == SDL_QUIT) { if (game_.running()) game_.stop(); requestQuit(); return; }
+
+    if (game_.running()) {
+        if (game_.owns(e)) { game_.handleEvent(e); return; }     // ゲームのウィンドウ宛て
+        // ゲームが動いている間は、エディタ側の入力を止める(元の Stop_MF)。
+        // ただし、止めるためのボタンと F5 だけは通す。
+        if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT &&
+            inRect(playRect(), e.button.x, e.button.y)) stopGame();
+        else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_F5) stopGame();
+        return;
+    }
     if (e.type == SDL_TEXTINPUT && swallowText_) { swallowText_ = false; return; }
     if (e.type == SDL_KEYDOWN) swallowText_ = false;
 
@@ -630,12 +690,13 @@ void App::handleEvent(const SDL_Event& e) {
         onKey(e.key);
         break;
     case SDL_TEXTEDITING:
-        if (focus_ == Focus::Tree || menu_.isOpen()) break;
+        if (focus_ == Focus::Tree || menu_.isOpen() || mode_ != EditMode::Script) break;
         lineEditComposition(focusEd(), e.edit);
         touch();
         break;
     case SDL_TEXTINPUT:
         if (focus_ == Focus::Tree || menu_.isOpen()) break;   // ツリー・メニューでは文字入力しない
+        if (mode_ != EditMode::Script) { forwardToTool(e); break; }
         if (focus_ == Focus::Search) {
             lineEditText(search_.input, e.text.text);
             search_.onQueryChanged(textEd(), viewRows());
@@ -653,6 +714,13 @@ void App::handleEvent(const SDL_Event& e) {
     case SDL_MOUSEBUTTONDOWN: {
         const int mx = e.button.x, my = e.button.y;
         touch();
+
+        // モード切り替え(メニューバー右端)
+        if (!menu_.isOpen() && my < gTop && e.button.button == SDL_BUTTON_LEFT) {
+            if (inRect(playRect(), mx, my)) { if (game_.running()) stopGame(); else playGame(); break; }
+            const int m = modeAt(mx, my);
+            if (m >= 0) { setMode((EditMode)m); break; }
+        }
 
         // メニューバー(開いている間は、ドロップダウンが全てのクリックを受ける)
         if (menu_.isOpen() || my < gTop) {
@@ -680,6 +748,12 @@ void App::handleEvent(const SDL_Event& e) {
                 }
                 break;
             }
+        }
+
+        // ペイント / マップ: ツリーの右側はそのツールが受ける
+        if (mode_ != EditMode::Script) {
+            if (my < winH_ - kStatusH) { focus_ = Focus::Text; forwardToTool(e); }
+            break;
         }
 
         // タブバー
@@ -729,6 +803,7 @@ void App::handleEvent(const SDL_Event& e) {
     }
     case SDL_MOUSEBUTTONUP:
         if (e.button.button == SDL_BUTTON_LEFT) { dragging_ = false; draggingSplit_ = false; tree_.endDrag(); }
+        if (mode_ != EditMode::Script) forwardToTool(e);   // ドラッグの終了(パン・スライダー)
         break;
     case SDL_MOUSEMOTION:
         if (menu_.isOpen()) { menu_.hover(e.motion.x, e.motion.y); break; }
@@ -740,6 +815,7 @@ void App::handleEvent(const SDL_Event& e) {
         }
         if (treeVisible_ && cursorSplit_)
             SDL_SetCursor(std::abs(e.motion.x - treeW_) <= 3 ? cursorSplit_ : SDL_GetDefaultCursor());
+        if (mode_ != EditMode::Script) { forwardToTool(e); break; }
         if (dragging_) {
             Editor& ed = textEd();
             ed.hasSelection = true;
@@ -757,6 +833,7 @@ void App::handleEvent(const SDL_Event& e) {
             else tree_.wheel(treeRect(), e.wheel.x, e.wheel.y);
             break;
         }
+        if (mode_ != EditMode::Script) { forwardToTool(e); break; }
         Editor& ed = textEd();
         ed.scrollRow = std::clamp(ed.scrollRow - e.wheel.y * 3, 0, ed.buf.numLines() - 1);
         break;
@@ -777,6 +854,11 @@ void App::relexIfNeeded() {
 void App::updateTitle() {
     Document& d = doc();
     std::string t = (d.modified ? "* " : "") + d.title() + " - Lua Editor";
+    if (mode_ != EditMode::Script) {
+        const std::string f = toolFileName();
+        t = std::string(currentToolModified() ? "* " : "") + (f.empty() ? "untitled" : f) +
+            (mode_ == EditMode::Paint ? " - Paint - Lua Editor" : " - Map - Lua Editor");
+    }
     if (t != lastTitle_) {
         SDL_SetWindowTitle(win_, t.c_str());
         lastTitle_ = t;
@@ -787,6 +869,8 @@ void App::render() {
     SDL_GetWindowSize(win_, &winW_, &winH_);
     syncLeft();
     if (treeVisible_) tree_.tick();
+    if (!SDL_IsTextInputActive()) SDL_StartTextInput();   // ペイントのダイアログが StopTextInput することがあるため
+    if (mode_ != EditMode::Script) { renderToolMode(); return; }
     Document& d = doc();
     Editor& ed = d.ed;
     const int top = ui::gTop + tabH();
@@ -946,6 +1030,7 @@ void App::render() {
     // メニューバー(ドロップダウンが他の全てに重なるよう最後に描く)
     updateMenuState();
     menu_.render(ren_, winW_);
+    drawModeTabs();
 
     // モーダル
     if (modal_ == Modal::FileDialog) {
@@ -990,11 +1075,12 @@ void App::syncTree() {
 
 void App::handleTreeAction(TreeExplorer::Action a) {
     if (a == TreeExplorer::Action::OpenFile) {
-        openFile(tree_.openRequest());
-        focus_ = Focus::Text;               // 開いたら編集に戻る
+        openPath(tree_.openRequest());               // 開いたら編集に戻る
     }
     else if (a == TreeExplorer::Action::NonLua) {
-        status("Only .lua files can be opened");
+        std::string ex;
+        for (const auto& x : openExts()) ex += (ex.empty() ? "" : "/") + x;
+        status("Only " + ex + " files can be opened in this mode");
     }
 }
 
@@ -1018,6 +1104,7 @@ void App::initMenus() {
 
     menu_.setMenus({
         { "File", 'f', {
+            item(MenuCmd::NewProject, "New Project...", "Ctrl+Shift+N"),
             item(MenuCmd::New, "New", "Ctrl+N"),
             item(MenuCmd::Open, "Open...", "Ctrl+O"),
             item(MenuCmd::OpenFolder, "Open Folder...", "Ctrl+Shift+O"),
@@ -1042,12 +1129,19 @@ void App::initMenus() {
             item(MenuCmd::FindPrev, "Find Previous", "Shift+F3"),
         } },
         { "View", 'v', {
+            item(MenuCmd::ModeScript, "Script Editor", "Ctrl+1"),
+            item(MenuCmd::ModePaint, "Paint", "Ctrl+2"),
+            item(MenuCmd::ModeMap, "Map Editor", "Ctrl+3"),
+            sep(),
             item(MenuCmd::ToggleExplorer, "Explorer", "Ctrl+B"),
             sep(),
             item(MenuCmd::NextTab, "Next Tab", "Ctrl+Tab"),
             item(MenuCmd::PrevTab, "Previous Tab", "Ctrl+Shift+Tab"),
         } },
         { "Tools", 't', {
+            item(MenuCmd::Play, "Run Game", "F5"),
+            item(MenuCmd::Stop, "Stop Game", "Shift+F5"),
+            sep(),
             item(MenuCmd::Completion, "Trigger Completion", "Ctrl+Space"),
             item(MenuCmd::Rescan, "Rescan Project Scripts", ""),
         } },
@@ -1070,6 +1164,27 @@ void App::updateMenuState() {
     set(MenuCmd::FindPrev, hasMatches);
     set(MenuCmd::Rescan, project_.hasRoot());
     if (MenuBar::Item* it = menu_.find((int)MenuCmd::ToggleExplorer)) it->checked = treeVisible_;
+
+    // モードに応じた有効/無効(Script 専用の項目は他のモードで暗くする)
+    const bool script = (mode_ == EditMode::Script);
+    set(MenuCmd::CloseTab, script);
+    set(MenuCmd::Find, script);
+    set(MenuCmd::Completion, script);
+    set(MenuCmd::NextTab, script);
+    set(MenuCmd::PrevTab, script);
+    if (!script) {
+        set(MenuCmd::FindNext, false);
+        set(MenuCmd::FindPrev, false);
+        const bool paint = (mode_ == EditMode::Paint);       // 編集コマンドが効くのはペイントだけ
+        for (MenuCmd c : { MenuCmd::Undo, MenuCmd::Redo, MenuCmd::Cut, MenuCmd::Copy, MenuCmd::Paste, MenuCmd::SelectAll })
+            set(c, paint);
+    }
+    auto check = [&](MenuCmd c, bool on) { if (MenuBar::Item* it = menu_.find((int)c)) it->checked = on; };
+    check(MenuCmd::ModeScript, mode_ == EditMode::Script);
+    check(MenuCmd::ModePaint, mode_ == EditMode::Paint);
+    check(MenuCmd::ModeMap, mode_ == EditMode::Map);
+    set(MenuCmd::Play, !game_.running() && project_.hasRoot());
+    set(MenuCmd::Stop, game_.running());
 }
 
 // Edit メニューは、対応する Ctrl+キー を送ったものとして処理する
@@ -1094,11 +1209,12 @@ void App::rescanProject() {
 void App::runMenuItem(const MenuBar::Item& it) {
     completion_.hide();
     switch ((MenuCmd)it.id) {
-    case MenuCmd::New:        newDoc(); break;
+    case MenuCmd::NewProject: beginNewProject(); break;
+    case MenuCmd::New:        newForMode(); break;
     case MenuCmd::Open:       beginOpen(); break;
     case MenuCmd::OpenFolder: beginFolder(); break;
-    case MenuCmd::Save:       saveDoc(cur_); break;
-    case MenuCmd::SaveAs:     beginSaveAs(cur_); break;
+    case MenuCmd::Save:       saveForMode(); break;
+    case MenuCmd::SaveAs:     saveAsForMode(); break;
     case MenuCmd::CloseTab:   requestClose(cur_); break;
     case MenuCmd::Quit:       requestQuit(); break;
 
@@ -1121,7 +1237,334 @@ void App::runMenuItem(const MenuBar::Item& it) {
         complDirty_ = true;
         complForce_ = true;
         break;
+    case MenuCmd::ModeScript: setMode(EditMode::Script); break;
+    case MenuCmd::ModePaint:  setMode(EditMode::Paint); break;
+    case MenuCmd::ModeMap:    setMode(EditMode::Map); break;
+    case MenuCmd::Play:       playGame(); break;
+    case MenuCmd::Stop:       stopGame(); break;
     case MenuCmd::Rescan:     rescanProject(); break;
     default: break;
     }
+}
+
+// ================= モード(ペイント / マップエディタ) =================
+namespace {
+const char* const kModeNames[3] = { "Script", "Paint", "Map" };
+}
+
+std::vector<std::string> App::openExts() const {
+    switch (mode_) {
+    case EditMode::Paint: return { ".png", ".jpg", ".jpeg", ".bmp" };
+    case EditMode::Map:   return { ".dat", ".png" };           // マップ(.dat)とタイルセット(.png)
+    default:              return { ".lua" };
+    }
+}
+
+SDL_Rect App::toolArea() const {
+    return { left(), gTop, std::max(1, winW_ - left()), std::max(1, winH_ - kStatusH - gTop) };
+}
+
+// PaintWidget は左 200px を「ツリーの置き場所」として空けたレイアウトなので、
+// ツリーの右端にツールバーが来るよう、その分だけ左へずらした領域を渡す。
+SDL_Rect App::paintBounds() const {
+    const int x = left() - PaintPane::kReservedLeft;
+    return { x, gTop, std::max(1, winW_ - x), std::max(1, winH_ - kStatusH - gTop) };
+}
+
+void App::updateToolBounds() {
+    if (mode_ == EditMode::Paint) {
+        paint_.ensure(ren_, paintBounds(), smallFont_);
+        paint_.setBounds(paintBounds());
+    }
+    else if (mode_ == EditMode::Map) {
+        map_.setBounds(toolArea());
+    }
+}
+
+void App::setMode(EditMode m) {
+    if (m == mode_) return;
+    menu_.close();
+    completion_.hide();
+    complDirty_ = false;
+    if (search_.visible) closeSearch();          // 検索は Script だけ
+    mode_ = m;
+    focus_ = Focus::Text;
+    dragging_ = false;
+    tree_.setOpenExts(openExts());               // ダブルクリックで開ける種類を切り替える
+    if (m == EditMode::Paint) paint_.ensure(ren_, paintBounds(), smallFont_);
+    if (m == EditMode::Map) map_.setBounds(toolArea());
+    if (m == EditMode::Script) syncTree();
+    if (!SDL_IsTextInputActive()) SDL_StartTextInput();
+    lastTitle_.clear();
+}
+
+SDL_Rect App::modeRect(int i) const {
+    int w[3], total = 0;
+    for (int k = 0; k < 3; ++k) { w[k] = textW(kModeNames[k]) + 24; total += w[k]; }
+    int x = winW_ - total - 8;
+    for (int k = 0; k < i; ++k) x += w[k];
+    return { x, 0, w[i], gTop };
+}
+
+int App::modeAt(int x, int y) const {
+    for (int i = 0; i < 3; ++i)
+        if (inRect(modeRect(i), x, y)) return i;
+    return -1;
+}
+
+void App::drawModeTabs() {
+    drawPlayButton();
+    for (int i = 0; i < 3; ++i) {
+        const SDL_Rect r = modeRect(i);
+        const bool sel = ((int)mode_ == i);
+        if (sel) {
+            fillRect(ren_, r, { 60, 70, 100, 255 });
+            fillRect(ren_, { r.x, r.y + r.h - 2, r.w, 2 }, { 100, 150, 220, 255 });
+        }
+        drawText(ren_, kModeNames[i], r.x + 12, (gTop - gLineH) / 2, sel ? kWhite : SDL_Color{ 150, 150, 170, 255 });
+    }
+}
+
+void App::forwardToTool(const SDL_Event& e) {
+    if (mode_ == EditMode::Paint) paint_.handleEvent(e);
+    else if (mode_ == EditMode::Map) map_.handleEvent(e);
+}
+
+bool App::currentToolModified() {
+    if (mode_ == EditMode::Paint) return paint_.active() && paint_.modified();
+    if (mode_ == EditMode::Map) return map_.modified();
+    return false;
+}
+
+bool App::toolsModified() {
+    return (paint_.active() && paint_.modified()) || map_.modified();
+}
+
+std::string App::toolFileName() const {
+    std::string p;
+    if (mode_ == EditMode::Paint) p = paint_.path();
+    else if (mode_ == EditMode::Map) p = map_.mapName();
+    return p.empty() ? std::string() : path2string_s(str2path(p).filename());
+}
+
+void App::renderToolMode() {
+    updateToolBounds();
+    updateTitle();
+    const bool noModal = (modal_ == Modal::None);
+    const bool caretOn = ((SDL_GetTicks() - lastAction_) / kBlinkMs) % 2 == 0;
+
+    fillRect(ren_, { 0, 0, winW_, winH_ }, kBg);
+    if (mode_ == EditMode::Paint) paint_.render();
+    else map_.render(ren_);
+
+    // ステータスバー
+    fillRect(ren_, { 0, winH_ - kStatusH, winW_, kStatusH }, kStatusBg);
+    const std::string f = toolFileName();
+    const std::string left = std::string(mode_ == EditMode::Paint ? "Paint" : "Map Editor") + "  " +
+        (f.empty() ? "untitled" : f) + (currentToolModified() ? "  [modified]" : "");
+    drawText(ren_, left, 8, winH_ - kStatusH + 2, kLineNo);
+    std::string right;
+    if (SDL_GetTicks() < statusUntil_) right = statusMsg_;
+    else if (project_.hasRoot())
+        right = "Project: " + path2string_s(project_.root().filename()) +
+                " (" + std::to_string(project_.fileCount()) + " scripts)";
+    drawText(ren_, right, winW_ - 8 - textW(right), winH_ - kStatusH + 2, kLineNo);
+
+    // エクスプローラー(ペイントの左 200px 分の上に重なる)
+    if (treeVisible_) {
+        tree_.render(ren_, treeRect(), focus_ == Focus::Tree && noModal);
+        if (focus_ == Focus::Tree && noModal)
+            fillRect(ren_, { treeW_ - 2, gTop, 2, winH_ - kStatusH - gTop }, { 100, 150, 220, 255 });
+    }
+
+    updateMenuState();
+    menu_.render(ren_, winW_);
+    drawModeTabs();
+
+    if (modal_ == Modal::FileDialog) {
+        dialog_.render(ren_, winW_, winH_, caretOn);
+        SDL_Rect r = dialog_.imeRect(winW_, winH_);
+        SDL_SetTextInputRect(&r);
+    }
+    else if (modal_ == Modal::ConfirmQuit) {
+        drawMessageBox(ren_, winW_, winH_, "There are unsaved changes.",
+            "[Y] Quit without saving   [N / Esc] Cancel");
+    }
+    SDL_RenderPresent(ren_);
+}
+
+// ================= モードごとのファイル操作(元の main の File メニューと同じ使い分け) =================
+void App::openPath(const std::string& path) {
+    const std::string name = path2string_s(str2path(path).filename());
+    const std::string ext = lowerAscii(path2string_s(str2path(path).extension()));
+    focus_ = Focus::Text;
+
+    switch (mode_) {
+    case EditMode::Script:
+        openFile(path);
+        break;
+    case EditMode::Paint:
+        if (paint_.load(path)) status("Opened " + name);
+        else status("Cannot open image: " + name);
+        break;
+    case EditMode::Map:
+        if (ext == ".png") {
+            std::string err;
+            if (map_.loadTileset(ren_, path, &err)) status("Tileset: " + name);
+            else status("Cannot load tileset: " + err);
+        }
+        else if (ext == ".dat") {
+            if (!map_.hasTileset()) status("Load a tileset (.png) first");
+            else if (map_.loadMap(path)) status("Opened " + name);
+            else status("Cannot open map: " + name);
+        }
+        else {
+            status("Unsupported file: " + name);
+        }
+        break;
+    }
+}
+
+void App::newForMode() {
+    switch (mode_) {
+    case EditMode::Script: newDoc(); break;
+    case EditMode::Paint:  paint_.newCanvas(); break;          // 「New Canvas」ダイアログ
+    case EditMode::Map:
+        if (map_.hasTileset()) { map_.clear(); status("New map"); }
+        else status("Load a tileset (.png) first");
+        break;
+    }
+}
+
+void App::saveForMode() {
+    switch (mode_) {
+    case EditMode::Script:
+        saveDoc(cur_);
+        break;
+    case EditMode::Paint: {
+        if (!paint_.active()) break;
+        const std::string p = paint_.path();
+        std::error_code ec;
+        if (!p.empty() && fs::exists(str2path(p), ec)) {         // 既存のファイルなら、そのまま上書き
+            const std::string name = path2string_s(str2path(p).filename());
+            if (paint_.save(p)) { status("Saved " + name); }
+            else status("Save failed: " + name);
+        }
+        else {
+            beginSaveAsTool();
+        }
+        break;
+    }
+    case EditMode::Map:
+        if (!map_.hasTileset()) { status("Load a tileset (.png) first"); break; }
+        if (map_.mapName().empty()) { beginSaveAsTool(); break; }
+        if (map_.save()) status("Saved " + path2string_s(str2path(map_.mapName()).filename()));
+        else status("Save failed");
+        break;
+    }
+}
+
+void App::saveAsForMode() {
+    if (mode_ == EditMode::Script) { beginSaveAs(cur_); return; }
+    if (mode_ == EditMode::Paint && !paint_.active()) return;
+    if (mode_ == EditMode::Map && !map_.hasTileset()) { status("Load a tileset (.png) first"); return; }
+    beginSaveAsTool();
+}
+
+void App::beginSaveAsTool() {
+    purpose_ = Purpose::SaveAs;
+    dialogDoc_ = -1;
+    const bool paint = (mode_ == EditMode::Paint);
+    const std::string cur = paint ? paint_.path() : map_.mapName();
+
+    fs::path start;
+    if (!cur.empty()) {
+        start = str2path(cur).parent_path();
+    }
+    else if (project_.hasRoot()) {                               // 画像は img、マップは maps へ
+        std::error_code ec;
+        start = project_.root() / (paint ? "img" : "maps");
+        if (!fs::is_directory(start, ec)) start = project_.root();
+    }
+    else {
+        start = defaultDir();
+    }
+    const std::string name = cur.empty() ? "" : path2string_s(str2path(cur).filename());
+    dialog_.open(FileDialog::Mode::SaveAs, start, name, "", "", { paint ? ".png" : ".dat" });
+    modal_ = Modal::FileDialog;
+}
+
+void App::saveToolAs(const std::string& path) {
+    const std::string name = path2string_s(str2path(path).filename());
+    const bool ok = (mode_ == EditMode::Paint) ? paint_.save(path) : map_.saveAs(path);
+    if (ok) { tree_.refresh(); status("Saved " + name); }
+    else status("Save failed: " + name);
+}
+
+// ================= ゲームの実行(元の GameEngine_Play ボタン) =================
+SDL_Rect App::playRect() const {
+    const int w = std::max(textW("Play"), textW("Stop")) + 34;
+    return { modeRect(0).x - 12 - w, 3, w, gTop - 6 };
+}
+
+void App::drawPlayButton() {
+    const SDL_Rect r = playRect();
+    const bool on = game_.running();
+    fillRect(ren_, r, on ? SDL_Color{ 150, 60, 60, 255 } : SDL_Color{ 45, 105, 60, 255 });
+    drawRectOutline(ren_, r, on ? SDL_Color{ 200, 100, 100, 255 } : SDL_Color{ 90, 160, 105, 255 });
+
+    const int cy = r.y + r.h / 2;                  // フォントに依存しないよう、アイコンは線と四角で描く
+    SDL_SetRenderDrawBlendMode(ren_, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(ren_, 235, 235, 235, 255);
+    if (on) {
+        const SDL_Rect sq{ r.x + 9, cy - 5, 10, 10 };
+        SDL_RenderFillRect(ren_, &sq);
+    }
+    else {
+        for (int i = 0; i < 6; ++i) SDL_RenderDrawLine(ren_, r.x + 9 + i, cy - 6 + i, r.x + 9 + i, cy + 6 - i);
+    }
+    drawText(ren_, on ? "Stop" : "Play", r.x + 26, (gTop - gLineH) / 2, kWhite);
+}
+
+// script/entry.lua を、別ウィンドウで実行する(元と同じ)。
+void App::playGame() {
+    if (game_.running()) { status("Game is already running"); return; }
+    if (!project_.hasRoot()) { status("No project. Use File > New Project... first"); return; }
+
+    const fs::path entry = project_.root() / "script" / "entry.lua";
+    std::error_code ec;
+    if (!fs::is_regular_file(entry, ec)) { status("entry.lua not found: " + path2string_s(entry)); return; }
+
+    // ゲームはディスク上のファイルを読む。保存していない変更は含まれない(元と同じ)ので、数だけ知らせる。
+    int unsaved = 0;
+    for (auto& d : docs_) {
+        if (d->dirty) d->relex();
+        if (d->modified) ++unsaved;
+    }
+
+    project_.loadBinds();                           // Project.MDGW の [Key_Binds] を読み直す
+    if (!game_.start(path2string_s(entry), project_.binds(), gFont, bigFont_)) {
+        status("Cannot start the game window");
+        return;
+    }
+    gameRunning_ = true;
+
+    std::string msg = "Game running - close its window (or press F5) to return";
+    if (unsaved > 0) msg += "   [" + std::to_string(unsaved) + " unsaved file(s) not included]";
+    status(msg);
+    statusUntil_ = 0xFFFFFFFFu;                     // 動いている間は出し続ける
+}
+
+void App::stopGame() {
+    game_.stop();
+}
+
+void App::pollGame() {
+    game_.frame();
+    const bool now = game_.running();
+    if (gameRunning_ && !now) {                     // ウィンドウを閉じた / 止めた
+        statusUntil_ = 0;
+        status("Game closed");
+    }
+    gameRunning_ = now;
 }

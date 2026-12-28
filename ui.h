@@ -47,7 +47,8 @@ extern int gTop;
 // タブバーの高さ
 inline int tabH() { return gLineH + 6; }
 
-TTF_Font* openFont(const char* userPath);
+TTF_Font* openFont(const char* userPath);                       // 本文用(FONT_SIZE)
+TTF_Font* openFontSized(const char* userPath, int size);        // 大きさを指定(ペイントの小さい文字用など)
 
 // タブは1スペース幅として扱う(描画・幅計算で同じ変換をかけて桁位置のズレを防ぐ)
 std::string detab(const std::string& s);
@@ -122,7 +123,11 @@ class FileDialog {
 public:
     enum class Mode { Open, SaveAs, Folder };
 
-    void open(Mode mode, const fs::path& startDir, const std::string& defaultName = "");
+    // title / note: 省略すると既定のタイトルになる。note は入力欄の下に薄く出す説明文。
+    // exts: 表示する拡張子(保存では先頭が補われる)。例: { ".png", ".jpg" }
+    void open(Mode mode, const fs::path& startDir, const std::string& defaultName = "",
+              const std::string& title = "", const std::string& note = "",
+              const std::vector<std::string>& exts = { ".lua" });
 
     bool finished() const { return finished_; }
     bool accepted() const { return accepted_; }
@@ -134,7 +139,7 @@ public:
 
 private:
     struct Entry { std::string name; bool isDir; };
-    struct Layout { SDL_Rect box, pathLine, list, input, ok, cancel, msg, hint; int rows; };
+    struct Layout { SDL_Rect box, pathLine, list, input, mkdir, ok, cancel, msg, hint; int rows; };
 
     Layout layout(int winW, int winH) const;
     void refresh();
@@ -146,6 +151,9 @@ private:
     void setName(const std::string& text);
     void confirm();
     void finish(const fs::path& p);
+    void makeDir();                 // 「+Dir」: 入力欄の名前でフォルダを作って移動
+    bool matchesExt(const fs::path& p) const;
+    std::string extText() const;    // ".png/.jpg" のような表示用
     void cancel();
     fs::path resolve(const std::string& text) const;
 
@@ -161,6 +169,9 @@ private:
     std::string result_;
     std::string message_;
     std::string pendingOverwrite_;
+    std::string title_;
+    std::string note_;
+    std::vector<std::string> exts_{ ".lua" };
 };
 
 // ============================================================
@@ -199,7 +210,9 @@ public:
     void endDrag() { dragH_ = false; }
 
     const std::string& openRequest() const { return openRequest_; }   // OpenFile のときのパス
-
+    // ダブルクリックで開けるファイルの種類(モードごとに切り替える)。それ以外は暗く表示する。
+    void setOpenExts(std::vector<std::string> exts) { openExts_ = std::move(exts); }
+    const std::vector<std::string>& openExts() const { return openExts_; }
 private:
     struct Node {
         std::string name;
@@ -229,6 +242,7 @@ private:
     void flattenInto(Node& n, int depth, std::vector<Row>& out);
     int indexOfSelected(const std::vector<Row>& rows) const;
     Action openFor(const Node& n);
+    bool isOpenable(const fs::path& p) const;
     int textWidthCached(const std::string& name);
     int rowWidth(const Row& r);                               // その行が必要とする幅(インデント + アイコン + 名前)
     Layout layoutFor(SDL_Rect area, const std::vector<Row>& rows);   // scrollX_ もここで範囲内に直す
@@ -243,6 +257,7 @@ private:
     bool needReveal_ = false;
     Uint32 lastRefresh_ = 0;
 
+    std::vector<std::string> openExts_{ ".lua" };
     int scrollX_ = 0;                          // 横スクロール量(px)
     bool dragH_ = false;                       // つまみをドラッグ中
     int dragOffset_ = 0;                       // つまみの左端からの掴み位置
