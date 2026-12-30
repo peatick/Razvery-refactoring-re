@@ -7,6 +7,7 @@
 #include "ui.h"
 #include "lang.h"
 #include "tools.h"
+#include "sound_pane.hpp"
 #include "engine.h"
 
 // ============================================================
@@ -82,7 +83,7 @@ private:
 enum class Focus { Text, Search, Tree };
 
 // 元の ScriptEditor / Paint / MapEditor のタブに相当
-enum class EditMode { Script, Paint, Map };
+enum class EditMode { Script, Paint, Map, Music };
 
 // メニュー項目の ID
 enum class MenuCmd {
@@ -91,7 +92,7 @@ enum class MenuCmd {
     Undo, Redo, Cut, Copy, Paste, SelectAll, Find, FindNext, FindPrev,
     ToggleExplorer, NextTab, PrevTab,
     Completion, Rescan,
-    ModeScript, ModePaint, ModeMap,
+    ModeScript, ModePaint, ModeMap, ModeMusic,
     Play, Stop
 };
 
@@ -104,7 +105,7 @@ public:
 
 private:
     enum class Modal { None, FileDialog, ConfirmClose, ConfirmQuit };
-    enum class Purpose { Open, SaveAs, Folder, NewProject };
+    enum class Purpose { Open, SaveAs, Folder, NewProject, ExportWave, ExportSong };
 
     // --- 状態 ---
     SDL_Window* win_ = nullptr;
@@ -129,6 +130,7 @@ private:
     PaintPane paint_;
     TTF_Font* smallFont_ = nullptr;   // ペイントのツールバー用(元は font_sml の 12pt が渡っていた)
     MapPane map_;
+    SoundPane sound_;
 
     // ゲームの実行(Play)
     GameRunner game_;
@@ -213,6 +215,8 @@ private:
     void saveForMode();
     void saveAsForMode();
     void beginSaveAsTool();
+    fs::path musicDir();                       // プロジェクトの music フォルダ(無ければ作る)
+    void handleSoundRequest();
     void saveToolAs(const std::string& path);
     bool toolsModified();                      // ペイントとマップのどちらかに未保存の変更があるか
     bool currentToolModified();                // 今のモードのものだけ

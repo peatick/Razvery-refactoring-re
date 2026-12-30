@@ -238,6 +238,7 @@ void App::shutdown() {
     game_.stop();                       // ゲームのウィンドウ(と Lua)を先に片付ける
     paint_.shutdown();                  // レンダラーを壊す前に、テクスチャを持つものを片付ける
     map_.shutdown();
+    sound_.shutdown();
     if (smallFont_ && smallFont_ != gFont) TTF_CloseFont(smallFont_);
     smallFont_ = nullptr;
     if (bigFont_ && bigFont_ != gFont) TTF_CloseFont(bigFont_);
@@ -395,7 +396,8 @@ void App::setProjectRoot(const std::string& dir, bool create) {
 void App::beginOpen() {
     purpose_ = Purpose::Open;
     fs::path start = defaultDir();
-    if (mode_ != EditMode::Script && project_.hasRoot()) {      // 画像は img、マップは maps から始める
+    if (mode_ == EditMode::Music) start = musicDir();
+    else if (mode_ != EditMode::Script && project_.hasRoot()) {      // 画像は img、マップは maps から始める
         std::error_code ec;
         const fs::path sub = project_.root() / (mode_ == EditMode::Paint ? "img" : "maps");
         if (fs::is_directory(sub, ec)) start = sub;
@@ -420,7 +422,7 @@ void App::beginNewProject() {
     std::error_code ec;
     dialog_.open(FileDialog::Mode::Folder, project_.hasRoot() ? project_.root() : fs::current_path(ec), "",
         "New Project - Select Folder",
-        "Creates img / script / maps and Project.MDGW here");
+        "Creates img / script / maps / music and Project.MDGW here");
     modal_ = Modal::FileDialog;
 }
 
@@ -459,6 +461,15 @@ void App::afterDialog() {
         }
         closeAfterSave_ = false;
         break;
+        case Purpose::ExportWave:
+    case Purpose::ExportSong: {
+        if (!ok) break;
+        const auto what = purpose_ == Purpose::ExportSong ? SoundWidget::Request::ExportSong
+                                                          : SoundWidget::Request::ExportWave;
+        if (sound_.exportTo(what, res)) { tree_.refresh(); status("Exported " + path2string_s(str2path(res).filename())); }
+        else status("Export failed");
+        break;
+    }
     case Purpose::Folder:
         if (ok) setProjectRoot(res);
         break;
@@ -544,6 +555,7 @@ void App::onKey(const SDL_KeyboardEvent& k) {
         case SDLK_1: setMode(EditMode::Script); return;
         case SDLK_2: setMode(EditMode::Paint); return;
         case SDLK_3: setMode(EditMode::Map); return;
+        case SDLK_4: setMode(EditMode::Music); return;
         case SDLK_TAB: if (mode_ == EditMode::Script) switchTo(cur_ + (shift ? -1 : 1)); return;
         case SDLK_PAGEDOWN: if (mode_ == EditMode::Script) switchTo(cur_ + 1); return;
         case SDLK_PAGEUP: if (mode_ == EditMode::Script) switchTo(cur_ - 1); return;
@@ -656,6 +668,11 @@ void App::onKey(const SDL_KeyboardEvent& k) {
 
 void App::handleEvent(const SDL_Event& e) {
     syncLeft();
+        if (e.type == SDL_DROPFILE) {          // Music モードではドロップした .wav / .song を開く
+        if (mode_ == EditMode::Music && modal_ == Modal::None && !game_.running()) openPath(e.drop.file);
+        SDL_free(e.drop.file);
+        return;
+    }
     if (e.type == SDL_QUIT) { if (game_.running()) game_.stop(); requestQuit(); return; }
 
     if (game_.running()) {
@@ -857,7 +874,8 @@ void App::updateTitle() {
     if (mode_ != EditMode::Script) {
         const std::string f = toolFileName();
         t = std::string(currentToolModified() ? "* " : "") + (f.empty() ? "untitled" : f) +
-            (mode_ == EditMode::Paint ? " - Paint - Lua Editor" : " - Map - Lua Editor");
+            (mode_ == EditMode::Paint ? " - Paint - Lua Editor" :
+             mode_ == EditMode::Map ? " - Map - Lua Editor" : " - Music - Lua Editor");
     }
     if (t != lastTitle_) {
         SDL_SetWindowTitle(win_, t.c_str());
@@ -978,7 +996,7 @@ void App::render() {
     if (focus_ == Focus::Text && noModal && !completion_.visible && ed.imeComposing.empty() &&
         ed.cursor.row >= ed.scrollRow && ed.cursor.row < last) {
         FuncLookup lookup = [&](const std::string& name, const std::string& qual) -> const lualex::FunctionDefinition* {
-            int rank = 3;
+            int rank = 2;
             const lualex::FunctionDefinition* best = nullptr;
             if (d.lexer) {
                 if (const auto* p = pickDefinition(d.lexer->definedFunctions(), name, qual, rank)) best = p;
@@ -1132,6 +1150,7 @@ void App::initMenus() {
             item(MenuCmd::ModeScript, "Script Editor", "Ctrl+1"),
             item(MenuCmd::ModePaint, "Paint", "Ctrl+2"),
             item(MenuCmd::ModeMap, "Map Editor", "Ctrl+3"),
+            item(MenuCmd::ModeMusic, "Music Editor", "Ctrl+4"),
             sep(),
             item(MenuCmd::ToggleExplorer, "Explorer", "Ctrl+B"),
             sep(),
@@ -1183,6 +1202,7 @@ void App::updateMenuState() {
     check(MenuCmd::ModeScript, mode_ == EditMode::Script);
     check(MenuCmd::ModePaint, mode_ == EditMode::Paint);
     check(MenuCmd::ModeMap, mode_ == EditMode::Map);
+    check(MenuCmd::ModeMusic, mode_ == EditMode::Music);
     set(MenuCmd::Play, !game_.running() && project_.hasRoot());
     set(MenuCmd::Stop, game_.running());
 }
@@ -1240,6 +1260,7 @@ void App::runMenuItem(const MenuBar::Item& it) {
     case MenuCmd::ModeScript: setMode(EditMode::Script); break;
     case MenuCmd::ModePaint:  setMode(EditMode::Paint); break;
     case MenuCmd::ModeMap:    setMode(EditMode::Map); break;
+    case MenuCmd::ModeMusic:  setMode(EditMode::Music); break;
     case MenuCmd::Play:       playGame(); break;
     case MenuCmd::Stop:       stopGame(); break;
     case MenuCmd::Rescan:     rescanProject(); break;
@@ -1249,13 +1270,14 @@ void App::runMenuItem(const MenuBar::Item& it) {
 
 // ================= モード(ペイント / マップエディタ) =================
 namespace {
-const char* const kModeNames[3] = { "Script", "Paint", "Map" };
+const char* const kModeNames[4] = { "Script", "Paint", "Map", "Music" };
 }
 
 std::vector<std::string> App::openExts() const {
     switch (mode_) {
     case EditMode::Paint: return { ".png", ".jpg", ".jpeg", ".bmp" };
-    case EditMode::Map:   return { ".dat", ".png" };           // マップ(.dat)とタイルセット(.png)
+    case EditMode::Map:   return { ".dat", ".png" };
+    case EditMode::Music: return { ".song", ".wav" };           // マップ(.dat)とタイルセット(.png)
     default:              return { ".lua" };
     }
 }
@@ -1277,12 +1299,20 @@ void App::updateToolBounds() {
         paint_.setBounds(paintBounds());
     }
     else if (mode_ == EditMode::Map) {
-        map_.setBounds(toolArea());
+                map_.setBounds(toolArea());
+    }
+    else if (mode_ == EditMode::Music) {
+        sound_.setBounds(toolArea());
     }
 }
 
 void App::setMode(EditMode m) {
     if (m == mode_) return;
+    if (m == EditMode::Music && !sound_.ensure(ren_, gFont)) {
+        status(std::string("Cannot open audio: ") + SDL_GetError());
+        return;
+    }
+    sound_.stop();
     menu_.close();
     completion_.hide();
     complDirty_ = false;
@@ -1294,27 +1324,28 @@ void App::setMode(EditMode m) {
     if (m == EditMode::Paint) paint_.ensure(ren_, paintBounds(), smallFont_);
     if (m == EditMode::Map) map_.setBounds(toolArea());
     if (m == EditMode::Script) syncTree();
+    if (m == EditMode::Music) { sound_.setBounds(toolArea()); musicDir(); tree_.refresh(); }
     if (!SDL_IsTextInputActive()) SDL_StartTextInput();
     lastTitle_.clear();
 }
 
 SDL_Rect App::modeRect(int i) const {
-    int w[3], total = 0;
-    for (int k = 0; k < 3; ++k) { w[k] = textW(kModeNames[k]) + 24; total += w[k]; }
+        int w[4], total = 0;
+    for (int k = 0; k < 4; ++k) { w[k] = textW(kModeNames[k]) + 24; total += w[k]; }
     int x = winW_ - total - 8;
     for (int k = 0; k < i; ++k) x += w[k];
     return { x, 0, w[i], gTop };
 }
 
 int App::modeAt(int x, int y) const {
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
         if (inRect(modeRect(i), x, y)) return i;
     return -1;
 }
 
 void App::drawModeTabs() {
     drawPlayButton();
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const SDL_Rect r = modeRect(i);
         const bool sel = ((int)mode_ == i);
         if (sel) {
@@ -1328,22 +1359,49 @@ void App::drawModeTabs() {
 void App::forwardToTool(const SDL_Event& e) {
     if (mode_ == EditMode::Paint) paint_.handleEvent(e);
     else if (mode_ == EditMode::Map) map_.handleEvent(e);
+    else if (mode_ == EditMode::Music) { sound_.handleEvent(e); handleSoundRequest(); }
+}
+
+fs::path App::musicDir() {
+    if (!project_.hasRoot()) return defaultDir();
+    std::error_code ec;
+    const fs::path d = project_.root() / "music";
+    fs::create_directories(d, ec);              // music が無い既存プロジェクトにも作る
+    return fs::is_directory(d, ec) ? d : project_.root();
+}
+
+// ウィジェット内のボタン(開く / WAV 書き出し)。ダイアログは music フォルダから始める。
+void App::handleSoundRequest() {
+    const auto r = sound_.takeRequest();
+    if (r == SoundWidget::Request::None) return;
+    if (r == SoundWidget::Request::Load) {
+        purpose_ = Purpose::Open;
+        dialog_.open(FileDialog::Mode::Open, musicDir(), "", "Open WAV", "", { ".wav" });
+    }
+    else {
+        const bool song = (r == SoundWidget::Request::ExportSong);
+        purpose_ = song ? Purpose::ExportSong : Purpose::ExportWave;
+        dialog_.open(FileDialog::Mode::SaveAs, musicDir(), "", "Export WAV", "", { ".wav" });
+    }
+    modal_ = Modal::FileDialog;
 }
 
 bool App::currentToolModified() {
     if (mode_ == EditMode::Paint) return paint_.active() && paint_.modified();
     if (mode_ == EditMode::Map) return map_.modified();
+    if (mode_ == EditMode::Music) return sound_.modified();
     return false;
 }
 
 bool App::toolsModified() {
-    return (paint_.active() && paint_.modified()) || map_.modified();
+    return (paint_.active() && paint_.modified()) || map_.modified() || sound_.modified();
 }
 
 std::string App::toolFileName() const {
     std::string p;
     if (mode_ == EditMode::Paint) p = paint_.path();
     else if (mode_ == EditMode::Map) p = map_.mapName();
+    else if (mode_ == EditMode::Music) p = sound_.path();
     return p.empty() ? std::string() : path2string_s(str2path(p).filename());
 }
 
@@ -1355,12 +1413,13 @@ void App::renderToolMode() {
 
     fillRect(ren_, { 0, 0, winW_, winH_ }, kBg);
     if (mode_ == EditMode::Paint) paint_.render();
-    else map_.render(ren_);
+    else if (mode_ == EditMode::Map) map_.render(ren_);
+    else sound_.render();
 
     // ステータスバー
     fillRect(ren_, { 0, winH_ - kStatusH, winW_, kStatusH }, kStatusBg);
     const std::string f = toolFileName();
-    const std::string left = std::string(mode_ == EditMode::Paint ? "Paint" : "Map Editor") + "  " +
+    const std::string left = std::string(mode_ == EditMode::Paint ? "Paint" : mode_ == EditMode::Map ? "Map Editor" : "Music") + "  " +
         (f.empty() ? "untitled" : f) + (currentToolModified() ? "  [modified]" : "");
     drawText(ren_, left, 8, winH_ - kStatusH + 2, kLineNo);
     std::string right;
@@ -1419,8 +1478,13 @@ void App::openPath(const std::string& path) {
             else status("Cannot open map: " + name);
         }
         else {
-            status("Unsupported file: " + name);
+                        status("Unsupported file: " + name);
         }
+        break;
+    case EditMode::Music:
+        if (ext != ".wav" && ext != ".song") status("Unsupported file: " + name);
+        else if (sound_.load(path, ext == ".wav")) status("Opened " + name);
+        else status("Cannot open: " + name);
         break;
     }
 }
@@ -1433,6 +1497,7 @@ void App::newForMode() {
         if (map_.hasTileset()) { map_.clear(); status("New map"); }
         else status("Load a tileset (.png) first");
         break;
+    case EditMode::Music:  sound_.newSong(); status("New song"); break;
     }
 }
 
@@ -1459,8 +1524,22 @@ void App::saveForMode() {
         if (!map_.hasTileset()) { status("Load a tileset (.png) first"); break; }
         if (map_.mapName().empty()) { beginSaveAsTool(); break; }
         if (map_.save()) status("Saved " + path2string_s(str2path(map_.mapName()).filename()));
+                else status("Save failed");
+        break;
+    case EditMode::Music: {
+        const std::string p = sound_.path();
+        bool inMusic = !p.empty();
+        if (inMusic && project_.hasRoot()) {     // music の外から開いたファイルは上書きしない
+            std::error_code ec;
+            const fs::path rel = fs::weakly_canonical(str2path(p), ec)
+                .lexically_relative(fs::weakly_canonical(musicDir(), ec));
+            inMusic = !rel.empty() && *rel.begin() != "..";
+        }
+        if (!inMusic) { beginSaveAsTool(); break; }
+        if (sound_.save(p, !sound_.pianoView())) { tree_.refresh(); status("Saved " + path2string_s(str2path(p).filename())); }
         else status("Save failed");
         break;
+    }
     }
 }
 
@@ -1473,7 +1552,15 @@ void App::saveAsForMode() {
 
 void App::beginSaveAsTool() {
     purpose_ = Purpose::SaveAs;
-    dialogDoc_ = -1;
+        dialogDoc_ = -1;
+    if (mode_ == EditMode::Music) {
+        const std::string ext = sound_.pianoView() ? ".song" : ".wav";
+        const std::string p = sound_.path();
+        const std::string file = p.empty() ? "" : path2string_s(str2path(p).filename());
+        dialog_.open(FileDialog::Mode::SaveAs, musicDir(), file, "", "", { ext });
+        modal_ = Modal::FileDialog;
+        return;
+    }
     const bool paint = (mode_ == EditMode::Paint);
     const std::string cur = paint ? paint_.path() : map_.mapName();
 
@@ -1496,7 +1583,9 @@ void App::beginSaveAsTool() {
 
 void App::saveToolAs(const std::string& path) {
     const std::string name = path2string_s(str2path(path).filename());
-    const bool ok = (mode_ == EditMode::Paint) ? paint_.save(path) : map_.saveAs(path);
+    const bool ok = (mode_ == EditMode::Paint) ? paint_.save(path)
+        : (mode_ == EditMode::Map) ? map_.saveAs(path)
+        : sound_.save(path, equals_ext(str2path(path), ".wav"));
     if (ok) { tree_.refresh(); status("Saved " + name); }
     else status("Save failed: " + name);
 }

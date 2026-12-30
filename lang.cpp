@@ -211,7 +211,7 @@ bool ProjectScripts::newProject(const std::string& dir, const std::string& cfgPa
     fs::path rp = str2path(dir);
     std::error_code ec;
     if (!fs::is_directory(rp, ec)) return false;
-    for (const char* sub : { "img", "script", "maps" })   // 既にあれば何もしない
+    for (const char* sub : { "img", "script", "maps", "music" })   // 既にあれば何もしない
         fs::create_directories(rp / sub, ec);
     return setRoot(dir, cfgPath);
 }
